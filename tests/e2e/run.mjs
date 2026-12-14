@@ -1,0 +1,102 @@
+import { chromium } from 'playwright';
+const base = process.env.URL || 'http://localhost:4173/my-portfolio/';
+let pass = 0, fail = 0;
+const ok = (c, m) => { c ? pass++ : fail++; console.log((c ? 'PASS ' : 'FAIL ') + m); };
+const b = await chromium.launch();
+const errs = [], bad = [];
+const track = (p) => {
+  p.on('console', (m) => m.type() === 'error' && errs.push(m.text()));
+  p.on('pageerror', (e) => errs.push(e.message));
+  p.on('response', (r) => { if (r.status() >= 400) bad.push(r.status() + ' ' + r.url()); });
+  p.on('request', (r) => { const u = new URL(r.url()); if (u.host === new URL(base).host && !u.pathname.startsWith(new URL(base).pathname)) bad.push('out-of-base ' + r.url()); });
+};
+const p = await b.newPage({ viewport: { width: 1366, height: 768 } });
+track(p);
+await p.goto(base + '?build=full');
+const t0 = Date.now();
+await p.waitForTimeout(1300);
+ok(await p.locator('.loader-dot').count() === 1, 'loader badge visible at start');
+await p.waitForTimeout(700);
+ok((await p.locator('.cur.on').count()) >= 10, 'at least 10 agent cursors visible');
+ok((await p.locator('.cur-tag').count()) === 16, '16 labeled cursors exist');
+await p.waitForTimeout(300);
+ok((await p.locator('.sel').count()) >= 1, 'wireframe selection boxes appear');
+ok((await p.locator('.sel .hd').count()) >= 8 && (await p.locator('.sel .chip.tl').first().isVisible()), 'wireframes have handles and chips');
+// scroll monotonic
+let prev = -1, mono = true, maxStep = 0;
+while (Date.now() - t0 < 60000) {
+  const [y, ph] = await p.evaluate(() => [scrollY, __agp.getSnapshot().phaseLabel]);
+  if (y < prev - 0.5 && ph !== 'TEAM JOINED' && ph !== 'BUILD COMPLETE') mono = false;
+  maxStep = Math.max(maxStep, y - prev);
+  prev = y;
+  const st = await p.evaluate(() => __agp.getSnapshot().status);
+  if (ph === 'TEAM JOINED' || ph === 'BUILD COMPLETE') prev = y;
+  if (st === 'complete') break;
+  await p.waitForTimeout(250);
+}
+const dur = (Date.now() - t0) / 1000;
+ok(mono, 'page scroll only moves downward during the intro');
+ok(dur > 44 && dur < 58, `intro lasts ~49s (measured ${dur.toFixed(1)}s)`);
+ok(await p.evaluate(() => !document.documentElement.hasAttribute('data-build')), 'build flag removed after finish');
+ok(await p.evaluate(() => [...document.querySelectorAll('.stat-n')].map((e) => e.textContent).join('|') === '4+|14|1'), 'hero counters end at 4+ | 14 | 1');
+ok(await p.evaluate(() => document.querySelector('.es-n span').textContent === '14'), 'experience counter ends at 14');
+ok(await p.evaluate(() => getComputedStyle(document.querySelector('.g-fill')).clipPath.includes('inset') && document.querySelector('.giant').style.getPropertyValue('--p') === ''), 'giant word fully filled');
+ok(await p.evaluate(() => scrollY > 4500), 'camera reached the bottom');
+ok(await p.evaluate(() => document.querySelector('.nav a.act').textContent === 'Contact'), 'nav pill = Contact at bottom');
+ok(await p.evaluate(() => getComputedStyle(document.querySelector('.agp-layer')).pointerEvents === 'none'), 'cursor layer is pointer-events:none');
+// nav scroll-spy
+await p.evaluate(() => scrollTo({ top: 0, behavior: 'instant' }));
+await p.waitForTimeout(300);
+ok(await p.evaluate(() => document.querySelector('.nav a.act').textContent === 'Home'), 'nav pill = Home at top');
+await p.evaluate(() => scrollTo({ top: document.getElementById('about').offsetTop, behavior: 'instant' }));
+await p.waitForTimeout(300);
+ok(await p.evaluate(() => document.querySelector('.nav a.act').textContent === 'About'), 'nav pill = About in About section');
+// ambient + replay/pause/skip
+ok((await p.locator('.cur.on').count()) === 0, 'cursors are absorbed into the sphere; none left afterwards');
+ok((await p.locator('.edge').count()) === 0, 'tilted red edge lines removed');
+ok(await p.evaluate(() => { const g = document.querySelector('.g-fill'); return g.scrollWidth >= g.clientWidth && parseFloat(getComputedStyle(g).paddingRight) > 0; }), 'gradient text has overshoot padding (no clipped glyphs)');
+await p.click('text=REPLAY BUILD');
+await p.waitForTimeout(3000);
+ok(await p.evaluate(() => __agp.getSnapshot().status === 'running'), 'replay restarts the build');
+await p.click('button[aria-label="Pause agent build"]');
+const t1 = await p.evaluate(() => __agp.scheduler.time);
+await p.waitForTimeout(800);
+ok(Math.abs((await p.evaluate(() => __agp.scheduler.time)) - t1) < 1, 'pause freezes the clock');
+await p.click('button[aria-label="Resume agent build"]');
+await p.waitForTimeout(500);
+ok((await p.evaluate(() => __agp.scheduler.time)) > t1 + 100, 'resume continues');
+await p.click('button[aria-label^="Skip build"]');
+await p.waitForTimeout(400);
+ok(await p.evaluate(() => __agp.getSnapshot().status === 'complete' && !document.documentElement.hasAttribute('data-build')), 'skip finishes instantly with full page');
+ok(await p.evaluate(() => [...document.querySelectorAll('.ch')].every((c) => getComputedStyle(c).opacity === '1')), 'all typed text visible after skip');
+// reduced motion
+const rp = await b.newPage({ viewport: { width: 1366, height: 768 }, reducedMotion: 'reduce' });
+track(rp);
+await rp.goto(base);
+await rp.waitForTimeout(800);
+ok(await rp.evaluate(() => !document.documentElement.hasAttribute('data-build') && document.querySelectorAll('.cur.on').length === 0), 'reduced motion: static page, no cursors');
+// mobile
+const mp = await b.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+track(mp);
+await mp.goto(base + '?build=off');
+await mp.waitForTimeout(800);
+ok(await mp.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), 'mobile 390px: no horizontal overflow');
+await mp.close();
+const mp2 = await b.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+track(mp2);
+await mp2.goto(base + '?build=full');
+await mp2.waitForTimeout(6000);
+ok(await mp2.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), 'mobile intro: no horizontal overflow');
+ok((await mp2.locator('.cur.on').count()) >= 8, 'mobile intro shows cursors');
+// no black screen when the inline script is blocked from running the build (static page still has content)
+const np = await b.newPage();
+track(np);
+await np.goto(base + '?build=skip');
+await np.waitForTimeout(600);
+ok(await np.evaluate(() => document.body.innerText.includes('THINGS') || document.body.innerText.toUpperCase().includes('THINGS')), 'static page has real content');
+ok(await np.evaluate(() => !document.body.innerText.match(/aarav|bengaluru/i) && document.body.innerText.includes('NASHIK, MAHARASHTRA, INDIA') && !document.querySelector('a[href^="mailto:"]')), 'new details present, no old placeholder text, no mailto link');
+ok(errs.length === 0, 'no console errors ' + JSON.stringify(errs));
+ok(bad.length === 0, 'no 4xx/out-of-base requests ' + JSON.stringify(bad));
+await b.close();
+console.log(`\n${pass} passed, ${fail} failed`);
+process.exit(fail ? 1 : 0);
